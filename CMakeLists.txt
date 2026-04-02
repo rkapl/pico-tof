@@ -25,6 +25,7 @@ set_target_properties(i2c_tof PROPERTIES
 
 target_link_libraries(i2c_tof
     pico_stdlib
+    pico_time
     pico_status_led
     hardware_i2c
 )

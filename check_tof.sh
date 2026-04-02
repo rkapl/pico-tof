@@ -49,4 +49,5 @@ if [[ -n "$timeout_seconds" ]]; then
     exec timeout "$timeout_seconds" cat /dev/ttyACM0
 fi
 
+stty -F /dev/ttyACM0 raw -echo -echoe -echok -icanon -icrnl -inlcr -ixon -opost
 exec cat /dev/ttyACM0
