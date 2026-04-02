@@ -1,0 +1,9 @@
+Vendored from:
+https://github.com/stm32duino/VL53L4CD
+
+Purpose:
+Official ST/Arduino VL53L4CD driver source adapted in this repository for RP2040 Pico use.
+
+Local integration notes:
+- Pico-specific Arduino/Wire compatibility shims live under src/compat/
+- The Pico app entrypoint using this driver lives in src/main.cpp
