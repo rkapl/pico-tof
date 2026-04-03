@@ -455,7 +455,7 @@ class VL53L4CD {
       uint16_t *p_measured_xtalk_kcps,
       int16_t nb_samples);
 
-  protected:
+  public:
 
     /**
      * @brief Read 32 bits through I2C.
@@ -511,7 +511,7 @@ class VL53L4CD {
 
     uint8_t VL53L4CD_I2CWrite(uint8_t DeviceAddr, uint16_t RegisterAddress, uint8_t *p_values, uint32_t size);
 
-  protected:
+  public:
 
     /* IO Device */
     TwoWire *dev_i2c;
