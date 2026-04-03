@@ -16,8 +16,9 @@ constexpr uint32_t kI2cBaudrateHz = 400000;
 constexpr uint kSdaPin = 26;
 constexpr uint kSclPin = 27;
 constexpr int kXshutPin = 28;
-constexpr uint32_t kTimingBudgetMs = 100;
-constexpr uint32_t kInterMeasurementMs = 120;
+constexpr uint8_t kSensorAddress7Bit = 0x29;
+constexpr uint32_t kTimingBudgetMs = 150;
+constexpr uint32_t kInterMeasurementMs = 0;
 
 TwoWire wire(i2c1);
 VL53L4CD tof(&wire, kXshutPin);
