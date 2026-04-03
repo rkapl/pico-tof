@@ -36,6 +36,9 @@ struct CommandBuffer {
 CommandBuffer command_buffer = {};
 SensorState sensor_state = SensorState::Paused;
 
+bool read_u8(uint16_t reg, uint8_t* value);
+void dump_register_range(const char* label, uint16_t start, uint16_t end);
+
 void set_led_color(uint8_t red, uint8_t green, uint8_t blue) {
   colored_status_led_set_on_with_color(PICO_COLORED_STATUS_LED_COLOR_FROM_RGB(red, green, blue));
 }
@@ -122,6 +125,7 @@ void print_help() {
   printf("  help\n");
   printf("  start\n");
   printf("  stop\n");
+  printf("  dump_range <start_hex> <end_hex>\n");
   printf("  show_cal\n");
   printf("  calib_offset <target_mm> <samples>\n");
   printf("  calib_xtalk <target_mm> <samples>\n");
@@ -157,6 +161,8 @@ void print_calibration_values() {
 void handle_command(char *line) {
   int arg0 = 0;
   int arg1 = 0;
+  unsigned int reg_start = 0;
+  unsigned int reg_end = 0;
 
   if (strcmp(line, "help") == 0) {
     print_help();
@@ -170,6 +176,15 @@ void handle_command(char *line) {
     } else {
       fail_and_pause("sensor start failed");
     }
+    return;
+  }
+
+  if (sscanf(line, "dump_range %x %x", &reg_start, &reg_end) == 2) {
+    if (reg_start > 0xffff || reg_end > 0xffff || reg_start > reg_end) {
+      printf("invalid range\n");
+      return;
+    }
+    dump_register_range("dump_range", (uint16_t)reg_start, (uint16_t)reg_end);
     return;
   }
 
@@ -279,6 +294,23 @@ void poll_commands() {
       printf("command too long\n");
     }
   }
+}
+
+bool read_u8(uint16_t reg, uint8_t* value) {
+  return tof.VL53L4CD_RdByte(tof.dev, reg, value) == VL53L4CD_ERROR_NONE;
+}
+
+void dump_register_range(const char* label, uint16_t start, uint16_t end) {
+  printf("%s %04x-%04x:", label, start, end);
+  for (uint16_t reg = start; reg <= end; ++reg) {
+    uint8_t value = 0;
+    if (read_u8(reg, &value)) {
+      printf(" %02x", value);
+    } else {
+      printf(" ??");
+    }
+  }
+  printf("\n");
 }
 
 }
