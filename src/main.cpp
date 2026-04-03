@@ -37,6 +37,7 @@ CommandBuffer command_buffer = {};
 SensorState sensor_state = SensorState::Paused;
 
 bool read_u8(uint16_t reg, uint8_t* value);
+bool write_u8(uint16_t reg, uint8_t value);
 void dump_register_range(const char* label, uint16_t start, uint16_t end);
 
 void set_led_color(uint8_t red, uint8_t green, uint8_t blue) {
@@ -126,6 +127,7 @@ void print_help() {
   printf("  start\n");
   printf("  stop\n");
   printf("  dump_range <start_hex> <end_hex>\n");
+  printf("  write_reg <addr_hex> <value_hex>\n");
   printf("  show_cal\n");
   printf("  calib_offset <target_mm> <samples>\n");
   printf("  calib_xtalk <target_mm> <samples>\n");
@@ -163,6 +165,8 @@ void handle_command(char *line) {
   int arg1 = 0;
   unsigned int reg_start = 0;
   unsigned int reg_end = 0;
+  unsigned int reg_addr = 0;
+  unsigned int reg_value = 0;
 
   if (strcmp(line, "help") == 0) {
     print_help();
@@ -185,6 +189,19 @@ void handle_command(char *line) {
       return;
     }
     dump_register_range("dump_range", (uint16_t)reg_start, (uint16_t)reg_end);
+    return;
+  }
+
+  if (sscanf(line, "write_reg %x %x", &reg_addr, &reg_value) == 2) {
+    if (reg_addr > 0xffff || reg_value > 0xff) {
+      printf("invalid write\n");
+      return;
+    }
+    if (write_u8((uint16_t)reg_addr, (uint8_t)reg_value)) {
+      printf("write_reg %04x=%02x\n", reg_addr, reg_value);
+    } else {
+      printf("write_reg failed %04x=%02x\n", reg_addr, reg_value);
+    }
     return;
   }
 
@@ -298,6 +315,10 @@ void poll_commands() {
 
 bool read_u8(uint16_t reg, uint8_t* value) {
   return tof.VL53L4CD_RdByte(tof.dev, reg, value) == VL53L4CD_ERROR_NONE;
+}
+
+bool write_u8(uint16_t reg, uint8_t value) {
+  return tof.VL53L4CD_WrByte(tof.dev, reg, value) == VL53L4CD_ERROR_NONE;
 }
 
 void dump_register_range(const char* label, uint16_t start, uint16_t end) {
