@@ -8,6 +8,7 @@ usage() {
 Usage:
   ./check_tof.sh
   ./check_tof.sh --timeout SECONDS
+  ./check_tof.sh --sleep SECONDS
   ./check_tof.sh --no-flash --cmd 'stop' --cmd 'dump_range 00ea 00ff' --timeout 4s
 
 Builds the firmware, flashes it with picotool, waits for USB serial to come up,
@@ -16,6 +17,7 @@ EOF
 }
 
 timeout_seconds=""
+sleep_seconds=""
 tty_device="${TOF_TTY:-/dev/ttyACM0}"
 do_flash=1
 cmds=()
@@ -25,6 +27,11 @@ while [[ $# -gt 0 ]]; do
         --timeout)
             [[ $# -ge 2 ]] || { usage; exit 1; }
             timeout_seconds="$2"
+            shift 2
+            ;;
+        --sleep)
+            [[ $# -ge 2 ]] || { usage; exit 1; }
+            sleep_seconds="$2"
             shift 2
             ;;
         --cmd)
@@ -82,5 +89,9 @@ for cmd in "${cmds[@]}"; do
     printf '%s\n' "$cmd" > "$tty_device"
     sleep 0.5
 done
+
+if [[ -n "$sleep_seconds" ]]; then
+    sleep "$sleep_seconds"
+fi
 
 wait "$reader_pid"

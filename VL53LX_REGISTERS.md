@@ -178,6 +178,20 @@ Important caveat:
 - On the `VL53L4CD`, this address space is also the normal result block.
 - Shared addresses do not prove that `VL53L4CD` supports `VL53L3CX` histogram mode.
 
+Current experiment note:
+- A pure `SYSTEM_START` poke (`0x0087 = 0x26`) changes the live block but does not by itself make the data clearly histogram-like.
+- Writing the small `VL53L3CX` histogram preset block below makes the `0x0088..0x00DA` payload decode much more plausibly as `24` histogram bins on the `VL53L4CD`:
+  - `0x005A..0x0063 = 00 20 00 1A 00 28 09 00 21 0B`
+  - `0x0078..0x0079 = 09 0B`
+  - `0x0087 = 26`
+- In that mode, the live block can be decoded using the `VL53LX_get_histogram_bin_data()` layout:
+  - header at `0x0088..0x008D`
+  - bins at `0x008E..0x00D5`
+  - reference phase at `0x00D6..0x00D7`
+  - VCSEL start at `0x00D8`
+  - special handling for bin `23` using `0x00D9..0x00DA`
+- This is still experimental and does not establish full `VL53L3CX` compatibility.
+
 ## NVM / Calibration Data Windows
 
 The source reads a large amount of manufacturing and customer calibration data from NVM-backed layouts.
@@ -214,8 +228,15 @@ From host-side probing against the `VL53L4CD` in this repo:
 - `0x013E..0x013F` is readable and non-zero.
 - `0x00EA..0x00FF` is readable and partly non-zero.
 - `0x0072..0x0075` is writable with `write_reg`.
+- `0x004F` is writable, but in our stopped-state tests it did not materially change the tail or wake additional result banks.
 - `0x013E` did not visibly change when written, so it is likely read-only, mirrored, or mode-controlled.
 - `0x0FB0..0x0FFF` appeared zero in our tests, both stopped and running, so the `VL53L3CX` shadow bank does not currently look useful on the `VL53L4CD`.
+- `0x0ED0..0x0F1C` also appeared zero in our tests, both stopped and in the experimental histogram-like mode.
+- `0x0087` is a meaningful live control byte on the `VL53L4CD`:
+  - normal running mode from the L4CD driver reads back as `0x21`
+  - `0x26` is accepted and changes the live result/tail blocks
+  - the tail bytes around `0x00E0` and `0x00E6..0x00E9` are especially mode-sensitive
+- A small subset of the `VL53L3CX` histogram preset does appear to influence how `0x0088..0x00DA` is formatted on the `VL53L4CD`, even though the shadow banks remain inactive.
 
 ## Practical Conclusion
 

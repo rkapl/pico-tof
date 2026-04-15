@@ -1,12 +1,12 @@
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 #include <stdio.h>
 #include <string.h>
 
+#include "Wire.h"
 #include "hardware/i2c.h"
 #include "pico/status_led.h"
 #include "pico/time.h"
-#include "Wire.h"
 #include "vl53l4cd_class.h"
 
 namespace {
@@ -28,6 +28,11 @@ enum class SensorState {
   Paused,
 };
 
+enum class RangingMode {
+  Standard,
+  HistogramExperiment,
+};
+
 struct CommandBuffer {
   char data[96];
   size_t len = 0;
@@ -35,27 +40,50 @@ struct CommandBuffer {
 
 CommandBuffer command_buffer = {};
 SensorState sensor_state = SensorState::Paused;
+RangingMode ranging_mode = RangingMode::Standard;
+uint8_t last_hist_stream_count = 0xff;
 
-bool read_u8(uint16_t reg, uint8_t* value);
+constexpr uint16_t kHistogramBlockStart = 0x0088;
+constexpr uint16_t kHistogramBlockEnd = 0x00da;
+constexpr size_t kHistogramBlockSize =
+    kHistogramBlockEnd - kHistogramBlockStart + 1;
+constexpr size_t kHistogramBinCount = 24;
+
+struct HistogramBlock {
+  uint8_t raw[kHistogramBlockSize];
+  uint8_t interrupt_status = 0;
+  uint8_t range_status = 0;
+  uint8_t report_status = 0;
+  uint8_t stream_count = 0;
+  uint16_t dss_actual_effective_spads = 0;
+  uint16_t reference_phase = 0;
+  uint8_t vcsel_start = 0;
+  uint32_t bins[kHistogramBinCount] = {};
+};
+
+bool read_u8(uint16_t reg, uint8_t *value);
 bool write_u8(uint16_t reg, uint8_t value);
-void dump_register_range(const char* label, uint16_t start, uint16_t end);
+bool read_bytes(uint16_t reg, uint8_t *values, size_t size);
+void dump_register_range(const char *label, uint16_t start, uint16_t end);
+bool read_histogram_block(HistogramBlock *hist);
+void print_histogram_block(const HistogramBlock &hist);
 
 void set_led_color(uint8_t red, uint8_t green, uint8_t blue) {
-  colored_status_led_set_on_with_color(PICO_COLORED_STATUS_LED_COLOR_FROM_RGB(red, green, blue));
+  colored_status_led_set_on_with_color(
+      PICO_COLORED_STATUS_LED_COLOR_FROM_RGB(red, green, blue));
 }
 
 void set_led_error() {
   int phase = to_ms_since_boot(get_absolute_time()) / 150 % 2;
   if (phase) {
-    colored_status_led_set_on_with_color(PICO_COLORED_STATUS_LED_COLOR_FROM_RGB(0x40, 0x00, 0x00));
+    colored_status_led_set_on_with_color(
+        PICO_COLORED_STATUS_LED_COLOR_FROM_RGB(0x40, 0x00, 0x00));
   } else {
-    colored_status_led_set_state(false);  
+    colored_status_led_set_state(false);
   }
 }
 
-void set_led_off() {
-  colored_status_led_set_state(false);
-}
+void set_led_off() { colored_status_led_set_state(false); }
 
 void fail_and_pause(const char *message) {
   set_led_error();
@@ -64,11 +92,13 @@ void fail_and_pause(const char *message) {
 }
 
 struct Color {
-  float red; float green; float blue;
+  float red;
+  float green;
+  float blue;
   Color operator*(float s) const {
-    return (Color) {.red = red*s, .green = green*s, .blue = blue*s};
+    return (Color){.red = red * s, .green = green * s, .blue = blue * s};
   }
-  Color& operator+=(const Color& b) {
+  Color &operator+=(const Color &b) {
     red += b.red;
     green += b.green;
     blue += b.blue;
@@ -93,10 +123,10 @@ void set_led_for_distance_mm(uint16_t distance_mm) {
   };
 
   static const MarkerColor kMarkers[] = {
-      {20.0f, {0, 1, 0}}, // green
-      {50.0f, {0, 1, 1}}, // turqoiuse
-      {80.0f, {1, 0, 1}}, // magenta
-      {110.0f, {0, 0, 1}}, // blue 
+      {20.0f, {0, 1, 0}},  // green
+      {50.0f, {0, 1, 1}},  // turqoiuse
+      {80.0f, {1, 0, 1}},  // magenta
+      {110.0f, {0, 0, 1}}, // blue
       {140.0f, {1, 1, 0}}, // orange
   };
   static const Color far = {1, 0, 0};
@@ -118,13 +148,15 @@ void set_led_for_distance_mm(uint16_t distance_mm) {
     acc += far * weight;
   }
 
-  set_led_color(Color::byte(acc.red), Color::byte(acc.green), Color::byte(acc.blue));
+  set_led_color(Color::byte(acc.red), Color::byte(acc.green),
+                Color::byte(acc.blue));
 }
 
 void print_help() {
   printf("commands:\n");
   printf("  help\n");
   printf("  start\n");
+  printf("  start_hist\n");
   printf("  stop\n");
   printf("  dump_range <start_hex> <end_hex>\n");
   printf("  write_reg <addr_hex> <value_hex>\n");
@@ -136,14 +168,44 @@ void print_help() {
 }
 
 bool start_accurate_ranging() {
-  return tof.VL53L4CD_SetRangeTiming(kTimingBudgetMs, kInterMeasurementMs) == VL53L4CD_ERROR_NONE &&
+  return tof.VL53L4CD_SetRangeTiming(kTimingBudgetMs, kInterMeasurementMs) ==
+             VL53L4CD_ERROR_NONE &&
          tof.VL53L4CD_StartRanging() == VL53L4CD_ERROR_NONE;
 }
 
 bool init_and_start_sensor() {
+  ranging_mode = RangingMode::Standard;
+  last_hist_stream_count = 0xff;
   return tof.InitSensor() == VL53L4CD_ERROR_NONE &&
          tof.VL53L4CD_SetOffset(kCalibOffset) == VL53L4CD_ERROR_NONE &&
          start_accurate_ranging();
+}
+
+bool init_and_start_histogram_experiment() {
+  static const struct {
+    uint16_t reg;
+    uint8_t value;
+  } kHistogramPreset[] = {
+      {0x005a, 0x00}, {0x005b, 0x20}, {0x005c, 0x00}, {0x005d, 0x1a},
+      {0x005e, 0x00}, {0x005f, 0x28}, {0x0060, 0x09}, {0x0061, 0x00},
+      {0x0062, 0x21}, {0x0063, 0x0b}, {0x0078, 0x09}, {0x0079, 0x0b},
+      {0x0087, 0x26},
+  };
+
+  if (tof.InitSensor() != VL53L4CD_ERROR_NONE) {
+    return false;
+  }
+  if (tof.VL53L4CD_SetOffset(kCalibOffset) != VL53L4CD_ERROR_NONE) {
+    return false;
+  }
+  for (const auto &write : kHistogramPreset) {
+    if (!write_u8(write.reg, write.value)) {
+      return false;
+    }
+  }
+  ranging_mode = RangingMode::HistogramExperiment;
+  last_hist_stream_count = 0xff;
+  return true;
 }
 
 void print_calibration_values() {
@@ -153,11 +215,8 @@ void print_calibration_values() {
   uint8_t offset_status = tof.VL53L4CD_GetOffset(&offset_mm);
   uint8_t xtalk_status = tof.VL53L4CD_GetXtalk(&xtalk_kcps);
 
-  printf("offset=%d mm (status=%u), xtalk=%u kcps (status=%u)\n",
-         offset_mm,
-         offset_status,
-         xtalk_kcps,
-         xtalk_status);
+  printf("offset=%d mm (status=%u), xtalk=%u kcps (status=%u)\n", offset_mm,
+         offset_status, xtalk_kcps, xtalk_status);
 }
 
 void handle_command(char *line) {
@@ -179,6 +238,16 @@ void handle_command(char *line) {
       printf("sensor started\n");
     } else {
       fail_and_pause("sensor start failed");
+    }
+    return;
+  }
+
+  if (strcmp(line, "start_hist") == 0) {
+    if (init_and_start_histogram_experiment()) {
+      sensor_state = SensorState::Running;
+      printf("sensor started in histogram experiment mode\n");
+    } else {
+      fail_and_pause("sensor histogram start failed");
     }
     return;
   }
@@ -210,6 +279,7 @@ void handle_command(char *line) {
     if (status == VL53L4CD_ERROR_NONE) {
       sensor_state = SensorState::Paused;
       set_led_off();
+      ranging_mode = RangingMode::Standard;
       printf("sensor stopped\n");
     } else {
       printf("sensor stop failed status=%u\n", status);
@@ -255,7 +325,8 @@ void handle_command(char *line) {
     uint8_t status = tof.VL53L4CD_StopRanging();
     sensor_state = SensorState::Paused;
     printf("running offset calibration target=%d mm samples=%d\n", arg0, arg1);
-    status |= tof.VL53L4CD_CalibrateOffset((int16_t)arg0, &measured_offset_mm, (int16_t)arg1);
+    status |= tof.VL53L4CD_CalibrateOffset((int16_t)arg0, &measured_offset_mm,
+                                           (int16_t)arg1);
     if (status == VL53L4CD_ERROR_NONE && start_accurate_ranging()) {
       sensor_state = SensorState::Running;
       printf("offset calibration complete offset=%d mm\n", measured_offset_mm);
@@ -272,7 +343,8 @@ void handle_command(char *line) {
     uint8_t status = tof.VL53L4CD_StopRanging();
     sensor_state = SensorState::Paused;
     printf("running xtalk calibration target=%d mm samples=%d\n", arg0, arg1);
-    status |= tof.VL53L4CD_CalibrateXtalk((int16_t)arg0, &measured_xtalk_kcps, (int16_t)arg1);
+    status |= tof.VL53L4CD_CalibrateXtalk((int16_t)arg0, &measured_xtalk_kcps,
+                                          (int16_t)arg1);
     if (status == VL53L4CD_ERROR_NONE && start_accurate_ranging()) {
       sensor_state = SensorState::Running;
       printf("xtalk calibration complete xtalk=%u kcps\n", measured_xtalk_kcps);
@@ -313,15 +385,20 @@ void poll_commands() {
   }
 }
 
-bool read_u8(uint16_t reg, uint8_t* value) {
+bool read_u8(uint16_t reg, uint8_t *value) {
   return tof.VL53L4CD_RdByte(tof.dev, reg, value) == VL53L4CD_ERROR_NONE;
+}
+
+bool read_bytes(uint16_t reg, uint8_t *values, size_t size) {
+  return tof.VL53L4CD_I2CRead(tof.dev, reg, values, size) ==
+         VL53L4CD_ERROR_NONE;
 }
 
 bool write_u8(uint16_t reg, uint8_t value) {
   return tof.VL53L4CD_WrByte(tof.dev, reg, value) == VL53L4CD_ERROR_NONE;
 }
 
-void dump_register_range(const char* label, uint16_t start, uint16_t end) {
+void dump_register_range(const char *label, uint16_t start, uint16_t end) {
   printf("%s %04x-%04x:", label, start, end);
   for (uint16_t reg = start; reg <= end; ++reg) {
     uint8_t value = 0;
@@ -334,7 +411,60 @@ void dump_register_range(const char* label, uint16_t start, uint16_t end) {
   printf("\n");
 }
 
+uint16_t decode_u16(const uint8_t *p) {
+  return (static_cast<uint16_t>(p[0]) << 8) | p[1];
 }
+
+uint32_t decode_u24(const uint8_t *p) {
+  return (static_cast<uint32_t>(p[0]) << 16) |
+         (static_cast<uint32_t>(p[1]) << 8) | static_cast<uint32_t>(p[2]);
+}
+
+bool read_histogram_block(HistogramBlock *hist) {
+  if (!read_bytes(kHistogramBlockStart, hist->raw, kHistogramBlockSize)) {
+    return false;
+  }
+
+  hist->interrupt_status = hist->raw[0];
+  hist->range_status = hist->raw[1];
+  hist->report_status = hist->raw[2];
+  hist->stream_count = hist->raw[3];
+  hist->dss_actual_effective_spads = decode_u16(&hist->raw[4]);
+
+  const size_t reference_phase_offset = 0x00d6 - kHistogramBlockStart;
+  const size_t vcsel_start_offset = 0x00d8 - kHistogramBlockStart;
+  const size_t bin_23_offset = 0x00d5 - kHistogramBlockStart;
+  const size_t bin_23_msb_offset = 0x00d9 - kHistogramBlockStart;
+  const size_t bin_23_lsb_offset = 0x00da - kHistogramBlockStart;
+  hist->reference_phase = decode_u16(&hist->raw[reference_phase_offset]);
+  hist->vcsel_start = hist->raw[vcsel_start_offset];
+
+  uint8_t patched[kHistogramBlockSize];
+  memcpy(patched, hist->raw, sizeof(patched));
+  patched[bin_23_offset] = static_cast<uint8_t>(
+      (patched[bin_23_msb_offset] << 2) + patched[bin_23_lsb_offset]);
+
+  const size_t first_bin_offset = 0x008e - kHistogramBlockStart;
+  for (size_t i = 0; i < kHistogramBinCount; ++i) {
+    hist->bins[i] = decode_u24(&patched[first_bin_offset + i * 3]);
+  }
+
+  return true;
+}
+
+void print_histogram_block(const HistogramBlock &hist) {
+  printf(
+      "hist irq=%u range=%u report=%u stream=%u spads=%u ref=%u vcsel=%u bins:",
+      hist.interrupt_status, hist.range_status, hist.report_status,
+      hist.stream_count, hist.dss_actual_effective_spads, hist.reference_phase,
+      hist.vcsel_start);
+  for (size_t i = 0; i < kHistogramBinCount; ++i) {
+    printf(" %lu", static_cast<unsigned long>(hist.bins[i]));
+  }
+  printf("\n");
+}
+
+} // namespace
 
 float phase_to_mm(uint16_t raw0, uint16_t raw1) {
   return (raw0 - raw1) / 10.3085947163 + kCalibOffset;
@@ -352,10 +482,8 @@ int main() {
 
   sleep_ms(2000);
 
-  printf("i2c-tof ranging on i2c1, SDA=GP%u, SCL=GP%u, XSHUT=GP%d\n",
-         kSdaPin,
-         kSclPin,
-         kXshutPin);
+  printf("i2c-tof ranging on i2c1, SDA=GP%u, SCL=GP%u, XSHUT=GP%d\n", kSdaPin,
+         kSclPin, kXshutPin);
 
   wire.begin();
   tof.begin();
@@ -367,8 +495,7 @@ int main() {
   }
 
   printf("ranging started: timing_budget=%lu ms inter_measurement=%lu ms\n",
-         (unsigned long)kTimingBudgetMs,
-         (unsigned long)kInterMeasurementMs);
+         (unsigned long)kTimingBudgetMs, (unsigned long)kInterMeasurementMs);
 
   while (true) {
     poll_commands();
@@ -376,6 +503,25 @@ int main() {
     if (sensor_state != SensorState::Running) {
       set_led_error();
       sleep_ms(10);
+      continue;
+    }
+
+    if (ranging_mode == RangingMode::HistogramExperiment) {
+      HistogramBlock hist = {};
+      if (!read_histogram_block(&hist)) {
+        fail_and_pause("histogram block read failed");
+        continue;
+      }
+      if (hist.stream_count != last_hist_stream_count) {
+        print_histogram_block(hist);
+        last_hist_stream_count = hist.stream_count;
+      }
+      if (tof.VL53L4CD_ClearInterrupt() != VL53L4CD_ERROR_NONE) {
+        fail_and_pause("histogram interrupt clear failed");
+        continue;
+      }
+      set_led_for_distance_mm(2000);
+      sleep_ms(500);
       continue;
     }
 
@@ -411,9 +557,10 @@ int main() {
       set_led_for_distance_mm(2000);
     }
 
-
-    printf("%u %.1f %.1f\n", result.distance_mm, result.distance_mm - phase_to_mm(phase0, phase1), phase_to_mm(phase0, phase1));
-    #if 0
+    printf("%u %.1f %.1f\n", result.distance_mm,
+           result.distance_mm - phase_to_mm(phase0, phase1),
+           phase_to_mm(phase0, phase1));
+#if 0
     printf("%u %u %u %.1f %.1f\n", result.distance_mm, phase0, phase1, 
       result.distance_mm - phase_to_mm(phase0),
       result.distance_mm - phase_to_mm(phase1)
@@ -426,6 +573,6 @@ int main() {
            result.signal_rate_kcps,
            result.ambient_rate_kcps,
            result.number_of_spad);
-    #endif
+#endif
   }
 }
