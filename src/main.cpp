@@ -17,8 +17,9 @@ constexpr uint kSdaPin = 26;
 constexpr uint kSclPin = 27;
 constexpr int kXshutPin = 28;
 constexpr uint8_t kSensorAddress7Bit = 0x29;
-constexpr uint32_t kTimingBudgetMs = 150;
+constexpr uint32_t kTimingBudgetMs = 200;
 constexpr uint32_t kInterMeasurementMs = 0;
+constexpr float kCalibOffset = -3;
 
 TwoWire wire(i2c1);
 VL53L4CD tof(&wire, kXshutPin);
@@ -136,7 +137,7 @@ bool start_accurate_ranging() {
 
 bool init_and_start_sensor() {
   return tof.InitSensor() == VL53L4CD_ERROR_NONE &&
-         tof.VL53L4CD_SetOffset(-11) == VL53L4CD_ERROR_NONE &&
+         tof.VL53L4CD_SetOffset(kCalibOffset) == VL53L4CD_ERROR_NONE &&
          start_accurate_ranging();
 }
 
@@ -283,6 +284,10 @@ void poll_commands() {
 
 }
 
+float phase_to_mm(uint16_t raw0, uint16_t raw1) {
+  return (raw0 - raw1) / 10.3085947163 + kCalibOffset;
+}
+
 int main() {
   stdio_init_all();
   status_led_init();
@@ -293,7 +298,7 @@ int main() {
   gpio_pull_up(kSdaPin);
   gpio_pull_up(kSclPin);
 
-  sleep_ms(2000);
+  sleep_ms(100);
 
   printf("i2c-tof ranging on i2c1, SDA=GP%u, SCL=GP%u, XSHUT=GP%d\n",
          kSdaPin,
@@ -333,6 +338,14 @@ int main() {
       continue;
     }
 
+    uint16_t phase0=0, phase0_sd=0, phase1=0;
+    uint16_t count0=0, count1=0;
+    tof.VL53L4CD_RdWord(tof.dev, 0x008e, &count0);
+    tof.VL53L4CD_RdWord(tof.dev, 0x0090, &count1);
+    tof.VL53L4CD_RdWord(tof.dev, 0x0092, &phase0_sd);
+    tof.VL53L4CD_RdWord(tof.dev, 0x0094, &phase0);
+    tof.VL53L4CD_RdWord(tof.dev, 0x00a8, &phase1);
+
     VL53L4CD_Result_t result = {};
     if (tof.VL53L4CD_GetResult(&result) != VL53L4CD_ERROR_NONE) {
       fail_and_pause("result read failed");
@@ -350,13 +363,10 @@ int main() {
       set_led_for_distance_mm(2000);
     }
 
-    printf("distance=%u mm raw=%u status=%u sigma=%u mm signal=%u kcps ambient=%u kcps spads=%u\n",
-           result.distance_mm,
-           result.distance_mm,
-           result.range_status,
-           result.sigma_mm,
-           result.signal_rate_kcps,
-           result.ambient_rate_kcps,
-           result.number_of_spad);
+    printf("orig distance=%u sigma=%u signal=%u\n", result.distance_mm, result.sigma_mm, result.signal_rate_kcps);
+    printf("cool distance=%.1f phase0=%u phase0_sd=%u phase1=%u count0=%u count1=%u\n",
+           phase_to_mm(phase0, phase1),
+           phase0, phase0_sd, phase1,
+           count0, count1);
   }
 }
